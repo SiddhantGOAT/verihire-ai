@@ -11,7 +11,7 @@ const mono = IBM_Plex_Mono({ subsets: ["latin"], weight: ["400", "500", "600"], 
 export const metadata: Metadata = {
   title: { default: "VeriHire AI — is this internship real?", template: "%s · VeriHire AI" },
   description:
-    "Paste a job posting, upload a screenshot or scan from your browser. VeriHire AI scores recruitment fraud risk from 0 to 100 and shows the exact phrases and red flags behind the score.",
+    "Paste a job posting or screenshot. VeriHire AI runs recruitment fraud scoring in your browser and explains the phrases and red flags behind every score.",
 };
 
 export const viewport: Viewport = { themeColor: "#07080d" };

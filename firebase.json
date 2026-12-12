@@ -1,13 +1,11 @@
 {
   "hosting": {
-    "site": "iron-vista-9ds98",
-    "source": ".",
+    "public": "out",
+    "cleanUrls": true,
     "ignore": [
-      ".firebase/**",
-      ".git/**",
-      "firebase-debug.log",
-      "firebase-debug.*.log",
-      "node_modules/**"
+      "firebase.json",
+      "**/.*",
+      "**/node_modules/**"
     ]
   }
 }

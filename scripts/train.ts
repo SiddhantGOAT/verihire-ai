@@ -1,4 +1,4 @@
-// Trains VeriHire's two branches and writes model/verihire-model.json + model/metrics.json.
+// Trains VeriHire's two branches and writes the model, public browser bundle and metrics.
 // Run:  npx tsx scripts/train.ts        (downloads EMSCAD on first run, ~50 MB)
 import fs from "node:fs";
 import os from "node:os";
@@ -12,6 +12,7 @@ import { generateIndian } from "./indian-data";
 const EMSCAD_URL = "https://huggingface.co/datasets/victor/real-or-fake-fake-jobposting-prediction/resolve/main/fake_job_postings.csv";
 const CACHE = path.join(os.tmpdir(), "verihire", "emscad.csv");
 const OUT = path.join(process.cwd(), "model");
+const PUBLIC = path.join(process.cwd(), "public");
 const INDIAN_WEIGHT = 4; // domain-adaptation up-weighting of the Indian rows
 const HYPER = { text: { minDf: 5, vocabFinal: 20000, l2Grid: [3e-6, 3e-5, 3e-4], lr: 2, momentum: 0.9, iters: [300, 150] }, meta: { rounds: 400, depth: 3, lr: 0.08, lambda: 1, minChildWeight: 1, patience: 60 } };
 
@@ -449,7 +450,10 @@ async function main() {
   };
 
   fs.mkdirSync(OUT, { recursive: true });
-  fs.writeFileSync(path.join(OUT, "verihire-model.json"), JSON.stringify(bundle));
+  const modelJson = JSON.stringify(bundle);
+  fs.writeFileSync(path.join(OUT, "verihire-model.json"), modelJson);
+  fs.mkdirSync(PUBLIC, { recursive: true });
+  fs.writeFileSync(path.join(PUBLIC, "verihire-model.json"), modelJson);
   fs.writeFileSync(path.join(OUT, "metrics.json"), JSON.stringify(out));
   const csv = (v: string) => `"${v.replace(/"/g, '""')}"`;
   fs.writeFileSync(path.join(OUT, "indian_augmentation.csv"), ["text,fraudulent,category,split", ...indian.map((x) => [csv(x.text), x.label, x.category, x.split].join(","))].join("\n"));

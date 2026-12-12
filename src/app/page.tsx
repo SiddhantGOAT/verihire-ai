@@ -1,9 +1,9 @@
 import { Scanner } from "@/components/Scanner";
 
 const STAGES = [
-  ["Input", "Pasted text, a screenshot read by Tesseract OCR on the server, or a page scraped by the Chrome extension."],
+  ["Input", "Pasted text or a screenshot read by Tesseract OCR in your browser."],
   ["Preprocess", "The text is cleaned and links, email domains, phone numbers, pay figures and urgency phrases are pulled out."],
-  ["Dual branch", "A language model scores the wording while gradient-boosted trees score 15 structural red flags."],
+  ["Dual branch", "A local language model scores the wording while gradient-boosted trees score 15 structural red flags."],
   ["Fuse + explain", "Risk = 100 × (0.65 · P_text + 0.35 · P_meta), then split into points per phrase and per check."],
   ["Verdict", "A gauge, highlighted phrases and a checklist, so you can see why and not just what."],
 ];
@@ -15,7 +15,7 @@ export default function Home() {
         <p className="eyebrow">Recruitment fraud forensics</p>
         <h1 className="mt-3 max-w-3xl font-display text-4xl font-semibold leading-[1.05] tracking-tight text-balance sm:text-6xl">Is this internship real?</h1>
         <p className="mt-4 max-w-2xl text-base leading-relaxed text-muted sm:text-lg">
-          Paste a posting, drop a screenshot or scan a job page from your browser. You get a fraud risk score out of 100 and the exact phrases and red flags behind it.
+          Paste a posting or drop a screenshot. Scoring happens on your device, and you get a fraud risk score out of 100 with the phrases and red flags behind it.
         </p>
       </section>
 

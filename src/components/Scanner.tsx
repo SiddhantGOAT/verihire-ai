@@ -1,56 +1,123 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import type { Analysis, PhraseSpan, RuleItem } from "@/lib/verihire/explain";
 import type { Band } from "@/lib/verihire/model";
+import { analyzeInBrowser } from "@/lib/verihire/browser";
 import { SAMPLES } from "@/lib/verihire/samples";
 import { BAND_META, RiskGauge } from "./RiskGauge";
 
-type Tab = "text" | "screenshot" | "extension";
+type Tab = "text" | "screenshot";
 type Busy = null | "ocr" | "analyzing" | "opening";
 type Feedback = "scam" | "legit" | null;
 
 interface HistoryRow {
-  id: number;
+  id: string;
   title: string;
   score: number;
   band: Band;
   source: string;
   feedback: Feedback;
   createdAt: string;
+  text: string;
 }
 
 interface Outcome {
   analysis: Analysis;
-  id: number | null;
+  id: string | null;
   saved: boolean;
   source: string;
   feedback: Feedback;
-  roundTrip: number | null;
+  elapsedMs: number | null;
   ocr?: { confidence: number; ms: number };
   sample?: boolean;
 }
 
-const CLIENT_KEY = "verihire.clientId";
+const HISTORY_KEY = "verihire.history";
 const TABS: { id: Tab; label: string }[] = [
   { id: "text", label: "Paste text" },
   { id: "screenshot", label: "Screenshot" },
-  { id: "extension", label: "Extension" },
 ];
-const SOURCE_LABEL: Record<string, string> = { text: "Pasted text", screenshot: "Screenshot", extension: "Browser extension" };
-const NETWORK_ERROR = "Couldn't reach the server. Check your connection and try again.";
+const SOURCE_LABEL: Record<string, string> = { text: "Pasted text", screenshot: "Screenshot" };
 
-function getClientId(): string {
+function getStorageSnapshot(): boolean {
   try {
-    let id = localStorage.getItem(CLIENT_KEY);
-    if (!id) {
-      const raw = typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
-      id = `web_${raw.replace(/-/g, "")}`;
-      localStorage.setItem(CLIENT_KEY, id);
-    }
-    return id;
+    localStorage.getItem(HISTORY_KEY);
+    return true;
   } catch {
-    return "";
+    return false;
+  }
+}
+
+function isHistoryRow(value: unknown): value is HistoryRow {
+  if (!value || typeof value !== "object") return false;
+  const row = value as Partial<HistoryRow>;
+  return (
+    typeof row.id === "string" &&
+    typeof row.title === "string" &&
+    typeof row.score === "number" &&
+    (row.band === "low" || row.band === "caution" || row.band === "high") &&
+    typeof row.source === "string" &&
+    (row.feedback === null || row.feedback === "scam" || row.feedback === "legit") &&
+    typeof row.createdAt === "string" &&
+    typeof row.text === "string"
+  );
+}
+
+function readHistory(): HistoryRow[] {
+  const raw = localStorage.getItem(HISTORY_KEY);
+  if (!raw) return [];
+  return parseHistory(raw);
+}
+
+function parseHistory(raw: string): HistoryRow[] {
+  if (!raw) return [];
+  const parsed: unknown = JSON.parse(raw);
+  if (!Array.isArray(parsed) || !parsed.every(isHistoryRow)) throw new Error("Saved scan history is invalid.");
+  return parsed.slice(0, 25);
+}
+
+function saveHistory(rows: HistoryRow[]): void {
+  localStorage.setItem(HISTORY_KEY, JSON.stringify(rows));
+  historyListeners.forEach((listener) => listener());
+}
+
+function getHistorySnapshot(): string | null {
+  try {
+    return localStorage.getItem(HISTORY_KEY) ?? "";
+  } catch {
+    return null;
+  }
+}
+
+const historyListeners = new Set<() => void>();
+const subscribeHistory = (listener: () => void) => {
+  historyListeners.add(listener);
+  return () => historyListeners.delete(listener);
+};
+const subscribeStorage = () => () => {};
+
+function newId(): string {
+  return typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function titleOf(text: string): string {
+  const line = text.split("\n").find((value) => value.trim().length > 0) ?? "Untitled posting";
+  const title = line.trim().replace(/\s+/g, " ");
+  return title.length > 96 ? `${title.slice(0, 95)}…` : title;
+}
+
+async function recognizeScreenshot(file: File): Promise<{ text: string; confidence: number }> {
+  const { createWorker } = await import("tesseract.js");
+  const worker = await createWorker("eng");
+  try {
+    const { data } = await worker.recognize(file);
+    return {
+      text: data.text.replace(/[ \t]+\n/g, "\n").replace(/\n{3,}/g, "\n\n").trim(),
+      confidence: Math.round(data.confidence),
+    };
+  } finally {
+    await worker.terminate();
   }
 }
 
@@ -163,45 +230,25 @@ export function Scanner() {
   const [busy, setBusy] = useState<Busy>(null);
   const [error, setError] = useState<string | null>(null);
   const [outcome, setOutcome] = useState<Outcome | null>(null);
-  const [clientId, setClientId] = useState<string | null>(null);
-  const [history, setHistory] = useState<HistoryRow[] | null>(null);
-  const [historyError, setHistoryError] = useState<string | null>(null);
+  const storageAvailable = useSyncExternalStore(subscribeStorage, getStorageSnapshot, () => false);
+  const historySnapshot = useSyncExternalStore(subscribeHistory, getHistorySnapshot, () => null);
+  const historyState = useMemo(() => {
+    if (historySnapshot === null) return { rows: null, error: null };
+    try {
+      return { rows: parseHistory(historySnapshot), error: null };
+    } catch {
+      return { rows: null, error: "Your scan history couldn't be loaded. New scans still work." };
+    }
+  }, [historySnapshot]);
+  const history = historyState.rows;
+  const [historyWriteError, setHistoryWriteError] = useState<string | null>(null);
+  const historyError = historyWriteError ?? historyState.error;
   const [file, setFile] = useState<File | null>(null);
   const [preview, setPreview] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
-  const [origin, setOrigin] = useState("");
   const resultRef = useRef<HTMLDivElement>(null);
   const fileRef = useRef<HTMLInputElement>(null);
-
-  const loadHistory = useCallback(async (id: string) => {
-    if (!id) return;
-    try {
-      const res = await fetch(`/api/scans?clientId=${encodeURIComponent(id)}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error);
-      setHistory(data.scans);
-      setHistoryError(null);
-    } catch {
-      setHistoryError("Your scan history couldn't be loaded. New scans still work.");
-    }
-  }, []);
-
-  useEffect(() => {
-    const id = getClientId();
-    setClientId(id);
-    setOrigin(window.location.origin);
-    void loadHistory(id);
-  }, [loadHistory]);
-
-  useEffect(() => {
-    if (!file) {
-      setPreview(null);
-      return;
-    }
-    const url = URL.createObjectURL(file);
-    setPreview(url);
-    return () => URL.revokeObjectURL(url);
-  }, [file]);
+  const previewRef = useRef<string | null>(null);
 
   const reveal = () => {
     requestAnimationFrame(() => {
@@ -220,35 +267,48 @@ export function Scanner() {
       setError(null);
       const started = performance.now();
       try {
-        const res = await fetch("/api/analyze", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: input, source, clientId: clientId || undefined, save: !opts.sample }),
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          setError(data.error ?? "The scan failed. Please try again.");
-          return;
+        const analysis = await analyzeInBrowser(input);
+        let id: string | null = null;
+        let saved = false;
+        if (!opts.sample && storageAvailable) {
+          const row: HistoryRow = {
+            id: newId(),
+            title: titleOf(analysis.text),
+            score: analysis.score,
+            band: analysis.band,
+            source,
+            feedback: null,
+            createdAt: new Date().toISOString(),
+            text: analysis.text,
+          };
+          try {
+            const rows = [row, ...readHistory()].slice(0, 25);
+            saveHistory(rows);
+            setHistoryWriteError(null);
+            id = row.id;
+            saved = true;
+          } catch {
+            setHistoryWriteError("This scan is ready, but couldn't be saved in this browser.");
+          }
         }
         setOutcome({
-          analysis: data.result,
-          id: data.id,
-          saved: data.saved,
+          analysis,
+          id,
+          saved,
           source,
           feedback: null,
-          roundTrip: Math.round(performance.now() - started),
+          elapsedMs: Math.round(performance.now() - started),
           ocr: opts.ocr,
           sample: opts.sample,
         });
         reveal();
-        if (data.saved && clientId) void loadHistory(clientId);
-      } catch {
-        setError(NETWORK_ERROR);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : "The scan could not be completed.");
       } finally {
         setBusy(null);
       }
     },
-    [clientId, loadHistory],
+    [storageAvailable],
   );
 
   const pickFile = (f: File | undefined | null) => {
@@ -261,9 +321,17 @@ export function Scanner() {
       setError("That image is larger than 8 MB. Crop it to the posting and try again.");
       return;
     }
+    if (previewRef.current) URL.revokeObjectURL(previewRef.current);
+    const url = URL.createObjectURL(f);
+    previewRef.current = url;
+    setPreview(url);
     setError(null);
     setFile(f);
   };
+
+  useEffect(() => () => {
+    if (previewRef.current) URL.revokeObjectURL(previewRef.current);
+  }, []);
 
   useEffect(() => {
     if (tab !== "screenshot") return;
@@ -282,72 +350,67 @@ export function Scanner() {
     if (!file) return;
     setBusy("ocr");
     setError(null);
+    const started = performance.now();
     try {
-      const form = new FormData();
-      form.append("image", file);
-      const res = await fetch("/api/ocr", { method: "POST", body: form });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(data.error ?? "The screenshot could not be read.");
-        setBusy(null);
+      const result = await recognizeScreenshot(file);
+      if (result.text.replace(/\s/g, "").length < 40) {
+        setError("Hardly any text could be read from that image. Try a sharper or larger screenshot, or paste the text instead.");
         return;
       }
-      setText(data.text);
-      await analyze(data.text, "screenshot", { ocr: { confidence: data.confidence, ms: data.ms } });
-    } catch {
-      setError(NETWORK_ERROR);
-      setBusy(null);
-    }
-  };
-
-  const openScan = async (id: number) => {
-    if (!clientId) return;
-    setBusy("opening");
-    setError(null);
-    try {
-      const res = await fetch(`/api/scans/${id}?clientId=${encodeURIComponent(clientId)}`);
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setError(data.error ?? "That scan couldn't be opened.");
-        return;
-      }
-      setOutcome({ analysis: data.result, id: data.id, saved: true, source: data.source, feedback: data.feedback, roundTrip: null });
-      setText(data.result.text);
-      setTab("text");
-      reveal();
-    } catch {
-      setError(NETWORK_ERROR);
+      setText(result.text);
+      await analyze(result.text, "screenshot", {
+        ocr: { confidence: result.confidence, ms: Math.round(performance.now() - started) },
+      });
+    } catch (err) {
+      setError(err instanceof Error ? `Screenshot OCR failed: ${err.message}` : "The screenshot could not be read.");
     } finally {
       setBusy(null);
     }
   };
 
-  const deleteScan = async (id: number) => {
-    if (!clientId) return;
+  const openScan = async (id: string) => {
+    if (!storageAvailable) return;
+    setBusy("opening");
+    setError(null);
     try {
-      const res = await fetch(`/api/scans/${id}?clientId=${encodeURIComponent(clientId)}`, { method: "DELETE" });
-      if (!res.ok && res.status !== 404) throw new Error();
-      setHistory((h) => h?.filter((row) => row.id !== id) ?? null);
+      const row = readHistory().find((scan) => scan.id === id);
+      if (!row) {
+        setError("That scan is no longer in this browser's history.");
+        return;
+      }
+      const analysis = await analyzeInBrowser(row.text);
+      setOutcome({ analysis, id: row.id, saved: true, source: row.source, feedback: row.feedback, elapsedMs: null });
+      setText(row.text);
+      setTab("text");
+      reveal();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "That scan couldn't be opened.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const deleteScan = async (id: string) => {
+    if (!storageAvailable) return;
+    try {
+      const rows = readHistory().filter((row) => row.id !== id);
+      saveHistory(rows);
+      setHistoryWriteError(null);
       setOutcome((o) => (o && o.id === id ? { ...o, id: null, saved: false } : o));
-      setHistoryError(null);
     } catch {
-      setHistoryError("That scan couldn't be deleted. Please try again.");
+      setHistoryWriteError("That scan couldn't be deleted. Please try again.");
     }
   };
 
   const sendFeedback = async (value: Exclude<Feedback, null>) => {
-    if (!outcome?.id || !clientId) return;
+    if (!outcome?.id || !storageAvailable) return;
     const next: Feedback = outcome.feedback === value ? null : value;
     const id = outcome.id;
     try {
-      const res = await fetch(`/api/scans/${id}?clientId=${encodeURIComponent(clientId)}`, {
-        method: "PATCH",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ feedback: next }),
-      });
-      if (!res.ok) throw new Error();
+      const rows = readHistory().map((row) => (row.id === id ? { ...row, feedback: next } : row));
+      saveHistory(rows);
+      setHistoryWriteError(null);
       setOutcome((o) => (o && o.id === id ? { ...o, feedback: next } : o));
-      setHistory((h) => h?.map((row) => (row.id === id ? { ...row, feedback: next } : row)) ?? null);
     } catch {
       setError("Your feedback couldn't be saved. Please try again.");
     }
@@ -367,7 +430,7 @@ export function Scanner() {
       {/* ------------------------------------------------ input column */}
       <div className="grid min-w-0 gap-6">
         <Panel>
-          <div role="tablist" aria-label="Input type" className="grid grid-cols-3 gap-1 rounded-xl bg-black/30 p-1">
+          <div role="tablist" aria-label="Input type" className="grid grid-cols-2 gap-1 rounded-xl bg-black/30 p-1">
             {TABS.map((t) => (
               <button
                 key={t.id}
@@ -401,7 +464,7 @@ export function Scanner() {
                 className="mt-2 block w-full resize-y rounded-xl border border-line bg-black/30 p-4 text-sm leading-relaxed placeholder:text-muted/70"
               />
               <div className="mt-2 flex items-center justify-between gap-3 text-xs text-muted">
-                <span>{trimmed > 0 && trimmed < 40 ? "Add a little more text so there is something to judge." : "Nothing is shared with other visitors."}</span>
+                <span>{trimmed > 0 && trimmed < 40 ? "Add a little more text so there is something to judge." : "Your text stays in this browser."}</span>
                 <span className="font-mono tabular-nums">{text.length.toLocaleString()} / 20,000</span>
               </div>
               <button type="button" className={`${primaryBtn} mt-4 w-full`} disabled={!canScan} onClick={() => void analyze(text, "text")}>
@@ -440,38 +503,10 @@ export function Scanner() {
                 </label>
                 {file && <p className="mt-2 font-mono text-xs text-muted [overflow-wrap:anywhere]">{file.name}</p>}
               </div>
-              <p className="mt-2 text-xs text-muted">PNG, JPEG or WebP up to 8 MB. Instagram ads, chat forwards and email screenshots work best when cropped to the message.</p>
+              <p className="mt-2 text-xs text-muted">PNG, JPEG or WebP up to 8 MB. OCR and scoring run in this browser; the image is not uploaded.</p>
               <button type="button" className={`${primaryBtn} mt-4 w-full`} disabled={!file || !!busy} onClick={() => void runOcr()}>
                 {busy === "ocr" ? "Reading screenshot…" : busy === "analyzing" ? "Scanning…" : "Read and scan screenshot"}
               </button>
-            </div>
-          )}
-
-          {tab === "extension" && (
-            <div role="tabpanel" id="panel-extension" aria-labelledby="tab-extension" className="mt-5">
-              <p className="text-sm leading-relaxed text-muted">
-                The Chrome extension adds a <span className="text-fg">Verify with AI</span> button to job pages on LinkedIn, Internshala and Unstop, and shows the risk score in an
-                overlay on the page.
-              </p>
-              <a href="/api/extension" download className={`${primaryBtn} mt-4 w-full`}>
-                Download extension (.zip)
-              </a>
-              <ol className="mt-5 grid gap-3 text-sm">
-                {[
-                  "Unzip the download.",
-                  "Open chrome://extensions and turn on Developer mode.",
-                  "Click “Load unpacked” and choose the verihire-extension folder.",
-                  "Open a job page and press “Verify with AI”. Selecting the posting text first scans exactly that selection.",
-                ].map((step, i) => (
-                  <li key={step} className="flex gap-3">
-                    <span className="grid size-6 shrink-0 place-items-center rounded-full bg-white/10 font-mono text-xs">{i + 1}</span>
-                    <span className="leading-snug">{step}</span>
-                  </li>
-                ))}
-              </ol>
-              <p className="mt-4 text-xs text-muted [overflow-wrap:anywhere]">
-                The zip is set up to send scans to {origin || "this site"}. You can change the address from the extension’s popup.
-              </p>
             </div>
           )}
 
@@ -481,35 +516,33 @@ export function Scanner() {
             </p>
           )}
 
-          {tab !== "extension" && (
-            <div className="mt-6 border-t border-line pt-5">
-              <p className="eyebrow">Or try a sample</p>
-              <div className="mt-3 grid gap-2 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3">
-                {SAMPLES.map((s) => (
-                  <button
-                    key={s.id}
-                    type="button"
-                    disabled={!!busy}
-                    onClick={() => {
-                      setTab("text");
-                      setText(s.text);
-                      void analyze(s.text, "text", { sample: true });
-                    }}
-                    className="min-h-14 rounded-xl border border-line bg-white/[0.04] px-3.5 py-2.5 text-left transition-colors hover:border-white/25 hover:bg-white/[0.08] disabled:opacity-50"
-                  >
-                    <span className="block text-sm font-medium">{s.label}</span>
-                    <span className="mt-0.5 block text-xs leading-snug text-muted">{s.hint}</span>
-                  </button>
-                ))}
-              </div>
+          <div className="mt-6 border-t border-line pt-5">
+            <p className="eyebrow">Or try a sample</p>
+            <div className="mt-3 grid gap-2 sm:grid-cols-3 lg:grid-cols-1 xl:grid-cols-3">
+              {SAMPLES.map((s) => (
+                <button
+                  key={s.id}
+                  type="button"
+                  disabled={!!busy}
+                  onClick={() => {
+                    setTab("text");
+                    setText(s.text);
+                    void analyze(s.text, "text", { sample: true });
+                  }}
+                  className="min-h-14 rounded-xl border border-line bg-white/[0.04] px-3.5 py-2.5 text-left transition-colors hover:border-white/25 hover:bg-white/[0.08] disabled:opacity-50"
+                >
+                  <span className="block text-sm font-medium">{s.label}</span>
+                  <span className="mt-0.5 block text-xs leading-snug text-muted">{s.hint}</span>
+                </button>
+              ))}
             </div>
-          )}
+          </div>
         </Panel>
 
-        <Panel title="Your recent scans" caption="Stored against this browser only. Samples are not saved.">
+        <Panel title="Your recent scans" caption="Saved in this browser only. Scans are never uploaded; samples are not saved.">
           {historyError && <p className="mt-4 rounded-xl border border-warn/40 bg-warn/10 px-4 py-3 text-sm text-[#ffe2b3]">{historyError}</p>}
-          {clientId === "" && <p className="mt-4 text-sm text-muted">History is off because this browser blocks local storage.</p>}
-          {clientId && !historyError && history === null && <p className="mt-4 text-sm text-muted">Loading…</p>}
+          {!storageAvailable && <p className="mt-4 text-sm text-muted">History is off because this browser blocks local storage.</p>}
+          {storageAvailable && !historyError && history === null && <p className="mt-4 text-sm text-muted">Loading…</p>}
           {history && history.length === 0 && <p className="mt-4 text-sm text-muted">Nothing yet. Postings you scan will be listed here so you can reopen them.</p>}
           {history && history.length > 0 && (
             <ul className="mt-3 divide-y divide-white/[0.07]">
@@ -698,7 +731,7 @@ export function Scanner() {
                   ["Preprocess", `${a.timings.preprocess} ms · ${a.wordCount.toLocaleString()} words`],
                   ["Dual branch", `A ${a.timings.text} ms · B ${a.timings.meta} ms`],
                   ["Fuse + explain", `${a.timings.explain} ms`],
-                  ["Verdict", outcome.roundTrip !== null ? `${outcome.roundTrip.toLocaleString()} ms round trip` : "Reopened from history"],
+                  ["Verdict", outcome.elapsedMs !== null ? `${outcome.elapsedMs.toLocaleString()} ms total` : "Reopened from history"],
                 ].map(([k, v], i) => (
                   <li key={k} className="rounded-lg border border-line bg-black/20 px-3 py-2.5">
                     <p className="font-mono text-[0.6875rem] text-uv">0{i + 1}</p>
@@ -711,7 +744,7 @@ export function Scanner() {
             </Panel>
 
             {outcome.id !== null && (
-              <Panel title="Did you find out the truth?" caption="Your answer is saved with this scan as a label for retraining the models.">
+              <Panel title="Did you find out the truth?" caption="Your answer is saved with this scan in this browser.">
                 <div className="mt-4 flex flex-wrap gap-2">
                   {(
                     [
@@ -733,7 +766,7 @@ export function Scanner() {
                 {outcome.feedback && <p className="mt-3 text-sm text-muted">Saved. Press the same button again to undo.</p>}
               </Panel>
             )}
-            {outcome.id === null && !outcome.sample && clientId !== "" && !outcome.saved && (
+            {outcome.id === null && !outcome.sample && storageAvailable && !outcome.saved && (
               <p className="px-1 text-sm text-muted">This scan isn’t in your history.</p>
             )}
           </>
