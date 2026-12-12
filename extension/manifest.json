@@ -1,0 +1,18 @@
+{
+  "manifest_version": 3,
+  "name": "VeriHire AI — verify job postings",
+  "version": "1.0.0",
+  "description": "Adds a \"Verify with AI\" button to LinkedIn, Internshala and Unstop job pages and shows the VeriHire fraud risk score on the page.",
+  "permissions": ["storage"],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "VeriHire AI", "default_popup": "popup.html" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.linkedin.com/*", "https://internshala.com/*", "https://unstop.com/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ]
+}
